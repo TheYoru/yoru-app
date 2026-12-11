@@ -488,9 +488,65 @@ export async function assertSupportedAddress(recipientId: string) {
     ])
     if (bannedAddresses.has(address)) throw new Error(errMsg)
 
-    // Next we check against the Chainalysis contract.
+    // Next we check against an opt-in HTTPS sanctions API (if configured) or the
+    // on-chain oracle. Note: Chainalysis stopped updating the public oracle
+    // (0x40C57923924B5c5c5455c48D93317139ADDaC8fb) in March 2026.
+    const apiUrl =
+        typeof process !== "undefined" && process.env
+            ? (process.env.NEXT_PUBLIC_SANCTIONS_API_URL || process.env.SANCTIONS_API_URL || "").trim()
+            : ""
+    if (apiUrl) {
+        if (await checkSanctionedViaApi(address, apiUrl)) throw new Error(errMsg)
+        return true
+    }
+
+    const customOracle =
+        typeof process !== "undefined" && process.env
+            ? (process.env.NEXT_PUBLIC_SANCTIONS_ORACLE_ADDRESS || process.env.SANCTIONS_ORACLE_ADDRESS || "").trim()
+            : ""
+    const oracleAddress = /^0x[0-9a-fA-F]{40}$/.test(customOracle)
+        ? customOracle
+        : "0x40C57923924B5c5c5455c48D93317139ADDaC8fb"
     const abi = ["function isSanctioned(address addr) external view returns (bool)"]
-    const contract = new Contract("0x40C57923924B5c5c5455c48D93317139ADDaC8fb", abi, provider)
+    const contract = new Contract(oracleAddress, abi, provider)
     if (await contract.isSanctioned(address)) throw new Error(errMsg)
     return true
+}
+
+export async function checkSanctionedViaApi(address: string, apiUrl: string): Promise<boolean> {
+    let base: URL
+    try {
+        base = new URL(apiUrl.trim())
+    } catch {
+        throw new Error("Invalid sanctions API URL")
+    }
+    if (base.protocol !== "https:" || base.username || base.password) {
+        throw new Error("Sanctions API URL must use https without embedded credentials")
+    }
+    const basePath = base.pathname.replace(/\/+$/, "")
+    const endpoint = new URL(base.origin)
+    endpoint.pathname = `${basePath}/v1/check/${encodeURIComponent(address)}`
+    endpoint.searchParams.set("only", "sanctions")
+
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 5_000)
+    try {
+        const res = await fetch(endpoint.toString(), {
+            headers: { Accept: "application/json" },
+            signal: controller.signal,
+        })
+        if (!res.ok) throw new Error(`Sanctions API HTTP ${res.status}`)
+        const data = (await res.json()) as {
+            sanctions?: { complete?: unknown; status?: unknown }
+        }
+        if (data?.sanctions?.complete !== true) {
+            throw new Error("Sanctions API returned incomplete coverage")
+        }
+        const status = data.sanctions.status
+        if (status === "SANCTIONED") return true
+        if (status === "NONE" || status === "UNSANCTIONED") return false
+        throw new Error("Sanctions API returned unrecognized status")
+    } finally {
+        clearTimeout(timer)
+    }
 }
